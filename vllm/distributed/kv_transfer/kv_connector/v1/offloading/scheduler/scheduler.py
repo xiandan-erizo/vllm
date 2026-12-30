@@ -2271,14 +2271,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self, req_status: RequestOffloadState, config_group_idx: int
     ) -> int:
         """The first block position a handler may still read."""
-        first_idxs = (
-            handler.first_live_chunk_idx(req_status, config_group_idx)
-            for handler in self._store_handlers.values()
-        )
-        return (
-            min((idx for idx in first_idxs if idx is not None), default=0)
-            * self.config.blocks_per_chunk
-        )
+        first_idx: int | None = None
+        for handler in self._store_handlers.values():
+            idx = handler.first_live_chunk_idx(req_status, config_group_idx)
+            if idx is None:
+                continue
+            if idx == 0:
+                return 0
+            if first_idx is None or idx < first_idx:
+                first_idx = idx
+        return 0 if first_idx is None else first_idx * self.config.blocks_per_chunk
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
@@ -2351,6 +2353,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if self._current_batch_write_candidate_block_ids:
             write_candidates = self._current_batch_write_candidate_block_ids
             blocks_per_chunk = self.config.blocks_per_chunk
+            kv_group_configs = self.config.kv_group_configs
             drains = set(scheduler_output.finished_req_ids or ()) | (
                 self._draining_req_ids
             )
@@ -2366,12 +2369,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for config_group_idx, group_state in enumerate(
                     drain_status.group_states
                 ):
-                    end = len(group_state.block_ids)
+                    block_ids = group_state.block_ids
+                    end = len(block_ids)
                     if limit is not None:
-                        group_config = self.config.kv_group_configs[config_group_idx]
+                        group_config = kv_group_configs[config_group_idx]
                         limit_chunks = limit // group_config.tokens_per_chunk
                         end = min(end, limit_chunks * blocks_per_chunk)
-                    block_ids = group_state.block_ids
+                    if end == 0:
+                        continue
                     start = self._first_live_block_idx(drain_status, config_group_idx)
                     # A drained chunk is copied whole, null pages included as
                     # placeholders, so one reused block must drop the chunk.
@@ -2405,21 +2410,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         self._running_freed_groups
                     ):
                         group_state = req_status.group_states[config_group_idx]
-                        start = self._first_live_block_idx(req_status, config_group_idx)
-                        end = (
-                            len(group_state.block_ids)
-                            if ends is None
-                            else ends[group_pos]
-                        )
+                        block_ids = group_state.block_ids
+                        end = len(block_ids) if ends is None else ends[group_pos]
                         if limit is not None:
-                            group_config = self.config.kv_group_configs[
-                                config_group_idx
-                            ]
+                            group_config = kv_group_configs[config_group_idx]
                             limit_chunks = limit // group_config.tokens_per_chunk
                             end = min(end, limit_chunks * blocks_per_chunk)
+                        if end == 0:
+                            continue
+                        start = self._first_live_block_idx(req_status, config_group_idx)
                         for j in range(start, end):
-                            if group_state.block_ids[j] in write_candidates:
-                                group_state.block_ids[j] = 0
+                            if block_ids[j] in write_candidates:
+                                block_ids[j] = 0
 
     def _track_store_job(
         self,

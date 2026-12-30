@@ -470,9 +470,11 @@ def final_swa_tail_start_chunk(
         SWA tail.
 
     """
+    if config.retention_interval is not None:
+        return None
     group_config = config.kv_group_configs[config_group_idx]
     alignment_blocks = _final_swa_alignment_blocks(config, group_config)
-    if alignment_blocks is None or config.retention_interval is not None:
+    if alignment_blocks is None:
         return None
     num_chunks = req_status.storable_chunks(
         group_config,

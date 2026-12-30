@@ -5,7 +5,7 @@ import threading
 import time
 import weakref
 from array import array
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
 from types import SimpleNamespace
@@ -12633,3 +12633,90 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+class _LenCountingKeys(Sequence):
+    def __init__(self, items: Sequence):
+        self._items = items
+        self.num_len_reads = 0
+
+    def __len__(self) -> int:
+        self.num_len_reads += 1
+        return len(self._items)
+
+    def __getitem__(self, idx):
+        return self._items[idx]
+
+
+@pytest.mark.parametrize("retention_interval", [None, 0, 16])
+def test_first_live_block_idx_respects_retention_and_handler_min(
+    request_runner, retention_interval: int | None
+):
+    """Under non-None retention_interval (including default 0), SWA groups have
+    no finish-time final tail below stored progress, so first_live_chunk_idx
+    returns the stored cursor directly without inspecting offload keys; under
+    dense retention (None), the dynamic aligned tail still lowers the cursor."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=64,
+        async_scheduling=False,
+        kv_cache_groups=_two_window_groups(),
+        retention_interval=retention_interval,
+        extra_config_overrides={"offload_prompt_only": False},
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    # 20 tokens: FA chunk 0 (16) stored; SWA group 2 (window 16, chunk 4) has
+    # stored through chunk 5 (20 tokens), whose aligned segment starts at chunk 4.
+    runner.new_request(token_ids=list(range(1, 21)), req_id="0")
+    runner._run(decoded_tokens=[100], complete_transfers=True)
+
+    scheduler = runner.connector_scheduler
+    req_status = scheduler._req_status["0"]
+    swa_group_idx = 2
+    swa_group = req_status.group_states[swa_group_idx]
+    counted_keys = _LenCountingKeys(swa_group.offload_keys)
+    swa_group.offload_keys = counted_keys
+
+    first_block = scheduler._first_live_block_idx(req_status, swa_group_idx)
+    if retention_interval is None:
+        # Dense retention keeps the aligned final segment [16..20) live (block 4).
+        assert first_block == 4
+        assert counted_keys.num_len_reads > 0
+    else:
+        assert first_block == 5
+        assert counted_keys.num_len_reads == 0
+
+
+def test_first_live_block_idx_zero_and_all_none_handlers(request_runner):
+    """_first_live_block_idx returns 0 when any handler returns 0 or when every
+    handler returns None."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "access_mode": "write",
+        },
+    )
+    runner.new_request(token_ids=list(range(1, 17)), req_id="0")
+    scheduler = runner.connector_scheduler
+    req_status = scheduler._req_status["0"]
+
+    # OnPreemptionStoreHandler always reports 0 as first live chunk.
+    assert scheduler._first_live_block_idx(req_status, 0) == 0
+
+    # When every handler returns None, default is 0.
+    class _NoneHandler:
+        def first_live_chunk_idx(self, req_status, config_group_idx):
+            return None
+
+    orig_handlers = scheduler._store_handlers
+    try:
+        scheduler._store_handlers = {StoreTrigger.ON_HANDOFF: _NoneHandler()}  # type: ignore[dict-item]
+        assert scheduler._first_live_block_idx(req_status, 0) == 0
+    finally:
+        scheduler._store_handlers = orig_handlers

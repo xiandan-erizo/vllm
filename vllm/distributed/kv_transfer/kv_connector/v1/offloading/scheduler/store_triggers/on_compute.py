@@ -145,13 +145,16 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
+        next_idx = next_idxs[config_group_idx]
+        if next_idx == 0 or self._config.retention_interval is not None:
+            return next_idx
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
             self._config, req_status, config_group_idx
         )
         if tail_start is None:
-            return next_idxs[config_group_idx]
-        return min(next_idxs[config_group_idx], tail_start)
+            return next_idx
+        return min(next_idx, tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
         """The next chunk to offer in each group."""
